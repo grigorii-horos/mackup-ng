@@ -53,23 +53,29 @@ pip install --upgrade mackup-ng
 # ...or as an isolated tool with uv
 uv tool install mackup-ng
 
-# Launch it and sync your files
-mackup-ng sync
+# Point it at a folder your sync tool (Syncthing, Dropbox, ...) shares,
+# and run the first sync
+mackup-ng init ~/Sync/Configs/Mackup
 ```
 
-You're all set and can back up from now on.
+You're all set: run `mackup-ng sync` whenever you want to sync, and
+`mackup-ng status` to see what it would do first.
 
-Next, on any new workstation, do:
+Next, on any new workstation, do the same:
 
 ```bash
-# Install mackup-ng
 pip install --upgrade mackup-ng
-
-# Launch it and sync your files
-mackup-ng sync
+mackup-ng init ~/Sync/Configs/Mackup
 ```
 
-Done!
+`init` lets the backup win that first sync, so the default configs of the
+applications you just installed cannot overwrite your real settings. Done!
+
+To sync a file no application config covers yet:
+
+```bash
+mackup-ng add ~/.config/some-tool
+```
 
 You can find more detailed instructions in [INSTALL.md](INSTALL.md).
 
@@ -91,9 +97,55 @@ A path inside your home folder is recorded relative to it, so the config stays
 correct on a machine whose home lives elsewhere. `init` refuses if a config
 already exists; it sets up a new machine rather than repointing a working one.
 
-`mackup-ng sync`
+`mackup-ng sync [<application>...]`
 
-Synchronize your application files between your home folder and the Mackup folder.
+Synchronize your application files between your home folder and the Mackup
+folder. Name applications (their ids, as `mackup-ng list` shows them) to sync
+and run the blocks of only those; dconf is left alone in that case.
+
+`mackup-ng status [<application>...]`
+
+Show what the next sync would do, without doing any of it — one line per
+change, nothing for what is already in step:
+
+```console
+$ mackup-ng status
+✗ .config/old-tool/config (deleted on laptop)
+↑ ~/.zshrc  (Zsh)
+↓ ~/.config/git/config  (Git)
+⇄ ~/.config/btop  (btop)
+! ~/.config/mpv/mpv.conf  (MPV)
+
+1 to back up, 1 to restore, 1 to merge, 1 conflict(s), 1 to delete
+```
+
+`↑` backs up, `↓` restores, `⇄` merges both ways (a directory, or a file
+with several destinations), `!` is a conflict (see below), `✗` a deletion.
+
+`mackup-ng add [--app=<id>] <path>...` / `mackup-ng forget [--app=<id>] <path>...`
+
+Start / stop syncing a file or folder from your home directory. `add` appends
+it to the `files` of a custom application config —
+`~/.config/mackup/applications/local.toml` unless `--app` names another —
+creating the config if needed. It edits the TOML as text, so comments and
+layout survive, and refuses a path another config already syncs. `forget`
+removes the entry again; it never deletes a file, here or in the backup.
+If `config.toml` lists `applications.sync`, add the config's id there.
+
+`mackup-ng check`
+
+Validate `config.toml` and every application, ignore and marker config:
+unparsable TOML, unknown keys, a `files` list written below a `[when]` header,
+unresolved `${VAR}`s, absolute paths, and application ids in
+`applications.sync` / `ignore` that no config defines. Exits with status 1
+when it finds a problem, so it also works in CI or a pre-commit hook.
+
+`mackup-ng trash` / `mackup-ng restore <path>...`
+
+List what syncs deleted or replaced (`-v` lists the files), and bring a path
+back. `restore` takes the newest saved copy, moves whatever is in its place to
+the trash first, and gives the restored file a fresh modification time so the
+next sync spreads it rather than overwriting it.
 
 `mackup-ng info <path>...`
 
@@ -174,8 +226,8 @@ deleted from one that has not arrived yet:
   back instead.
 
 Nothing is ever unlinked outright: every deleted file is moved to
-`.mackup-trash/<date>-<host>/` inside the Mackup folder, where you can restore
-it from. A file missing from the Mackup folder *without* a tombstone is never
+`.mackup-trash/<date>-<host>/` inside the Mackup folder, where `mackup-ng restore
+<path>` brings it back from. A file missing from the Mackup folder *without* a tombstone is never
 deleted locally (the storage backend may not have finished downloading).
 
 A machine with no snapshot yet (the first sync, a fresh install) detects no
@@ -189,6 +241,21 @@ The `mackup rm` command of earlier versions is gone. Its `.mackup-deletions`
 log is still honored as tombstones (dated by the log's modification time) and
 is left untouched, so machines on an older version keep working; delete it by
 hand once every machine is upgraded.
+
+### Conflicts
+
+Newest-wins is right when only one side changed since the last sync. When a
+file changed on *both* sides — you edited it here while another machine
+edited it too — the newer edit still wins, so a sync never stops to ask, but
+the copy it replaces is saved first to
+`.mackup-conflicts/<date>-<host>/` in the Mackup folder. The sync prints a
+warning for each one; `mackup-ng trash` lists them and
+`mackup-ng restore <path>` swaps the saved version back in. Files changed
+identically on both sides are not a conflict.
+
+Conflicts are detected per file (inside a synced directory too) against the
+same machine-local snapshot the deletion tracking uses, so a machine detects
+none before its first sync.
 
 ### Ignored files
 

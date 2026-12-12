@@ -141,6 +141,12 @@ path is the source. Two consequences:
   read as tombstones dated by the log's mtime and never written or deleted
   (`legacy_tombstones`), so older mackup-ng versions keep working. Design:
   `docs/superpowers/specs/2026-11-24-deletion-tracking-design.md`.
+- **Conflicts** (`conflicts.py`): when the newest copy is about to replace
+  one that *also* changed since the snapshot (and differs), the loser is
+  first copied to `.mackup-conflicts/<date>-<host>/{home,backup}/<path>` in
+  the backup folder (`ApplicationProfile.guard_conflict`, per file and per
+  directory entry). Newest still wins; no snapshot entry → no conflict. If
+  the copy cannot be saved, the loser is left alone.
 
 ## Processing Order
 
@@ -234,6 +240,29 @@ reject them (`LEGACY_CONFIG_FILE`, `LEGACY_HOME_DIR` — see `constants.py`).
    config.
 4. snapshot refresh (not on `--dry-run`), then dconf load (restore-role
    machines).
+
+`mackup sync <app>...` narrows all of this to the named configs (intersected
+with `config.toml`'s selection) and skips both dconf steps. Steps 1–2 are
+`syncplan.plan_sync`, which `mackup status` (`status.py`) shares: it runs the
+plan against a dry-run `ApplicationProfile` and prints one symbol per changed
+group (`↑ ↓ ⇄ ! ✗`).
+
+### User-facing helpers
+
+- `mackup add|forget [--app=<id>] <path>...` (`custom.py`) edits
+  `~/.config/mackup/applications/<id>.toml` (default `local`) as **text**, so
+  comments survive, and re-parses the result: an edit that changes anything
+  but the one `files` entry is refused. Paths containing `{ } [ ] ${` are
+  refused (they would be read as templates).
+- `mackup check` (`check.py`) runs before `Mackup()` is built, so a broken
+  `config.toml` is reported, not fatal. App-config problems come from
+  `ApplicationsDatabase.warnings` (`_warn` both prints and collects; build it
+  with `quiet=True` to only collect) — route any new config warning in
+  `appsdb.py` through `self._warn`, or `check` will not see it.
+- `mackup trash` / `mackup restore <path>...` (`recovery.py`) list and undo
+  runs in `.mackup-trash/` and `.mackup-conflicts/`. A restored file gets a
+  fresh mtime (it must win the next sync); whatever it replaces is moved to
+  the trash.
 
 `mackup apply` walks every config's units the same way but only runs their
 actions — it never syncs files.

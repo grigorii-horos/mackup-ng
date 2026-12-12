@@ -67,6 +67,7 @@ from docopt import docopt
 from . import (
     blocks,
     conditions,
+    conflicts,
     dconf,
     deletions,
     hooks,
@@ -512,6 +513,8 @@ def main() -> None:
         )
 
         log_entries: dict[str, dict] = {}
+        conflicts_dir = conflicts.run_dir(backup_root)
+        total_conflicts = 0
         for app_name in sorted(app_db.get_app_names()):
             if not app_db.config_enabled(app_name):
                 if verbose:
@@ -542,6 +545,8 @@ def main() -> None:
                     # outranks whatever the freshly installed applications
                     # have just written into $HOME.
                     prefer_backup=bool(args["init"]),
+                    snapshot=snapshot,
+                    conflicts_dir=conflicts_dir,
                 )
                 header_printed = False
 
@@ -580,6 +585,8 @@ def main() -> None:
                 blocks.flush_pending_starts(pending_starts)
 
             report_config(pretty_name, stats, tally)
+            if stats is not None:
+                total_conflicts += stats["conflicts"]
 
         if deletion_stats["deleted"]:
             verb = "Would delete" if dry_run else "Deleted"
@@ -587,6 +594,17 @@ def main() -> None:
                 utils.colorize_message(
                     f"{verb} {deletion_stats['deleted']} file(s), moved to "
                     f"{os.path.join(backup_root, deletions.TRASH_DIRNAME)}",
+                ),
+            )
+        if total_conflicts:
+            where = (
+                "would be kept in" if dry_run else "kept in"
+            )
+            print(
+                utils.colorize_message(
+                    f"Warning: {total_conflicts} conflict(s): the older edits"
+                    f" are {where} {conflicts_dir} — `mackup trash` lists them,"
+                    " `mackup restore <path>` brings one back",
                 ),
             )
         if deletion_stats["errors"]:

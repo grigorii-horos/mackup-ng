@@ -9,20 +9,23 @@ import math
 import os
 from collections.abc import Callable
 
-from . import ignore, utils
+from . import conflicts, ignore, utils
 from .mackup import Mackup
 
 
 class ApplicationProfile:
     """Instantiate this class with application specific data."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         mackup: Mackup,
         dry_run: bool,
         verbose: bool,
         ignore_globs: ignore.Globs = (),
         prefer_backup: bool = False,
+        *,
+        snapshot: dict[str, list[int]] | None = None,
+        conflicts_dir: str | None = None,
     ) -> None:
         """Create an ApplicationProfile bound to a Mackup storage folder.
 
@@ -37,6 +40,12 @@ class ApplicationProfile:
         configs with today's timestamp, so the ordinary newest-wins rule would
         let those defaults beat the real settings in the backup — and then
         propagate them to every other machine on the next sync.
+
+        ``snapshot`` is what this machine saw at its last sync (see
+        :mod:`mackup_ng.deletions`). With it, a copy that is about to be
+        replaced although it changed since then too is a conflict: it is
+        saved under ``conflicts_dir`` before being overwritten. Without it,
+        conflicts are not detected.
         """
         assert isinstance(mackup, Mackup)
         self.mackup: Mackup = mackup
@@ -47,6 +56,10 @@ class ApplicationProfile:
         # Trailing separator so a sibling folder whose name merely starts with
         # the backup folder's name is not mistaken for a path inside it.
         self.backup_root: str = os.path.join(mackup.mackup_folder, "")
+        self.snapshot: dict[str, list[int]] | None = snapshot
+        self.conflicts_dir: str = conflicts_dir or conflicts.run_dir(
+            mackup.mackup_folder,
+        )
 
     def effective_mtime(self, path: str) -> float:
         """This profile's :meth:`get_effective_mtime`, ignores applied.
@@ -89,7 +102,62 @@ class ApplicationProfile:
             "deleted": 0,
             "skipped": 0,
             "errors": 0,
+            "conflicts": 0,
         }
+
+    @staticmethod
+    def member_keys(source: str, dests: list[str]) -> list[str]:
+        """Snapshot keys of a group's members, parallel to member_paths()."""
+        return [
+            conflicts.snapshot_key("backup", source),
+            *(conflicts.snapshot_key("home", dest) for dest in dests),
+        ]
+
+    def guard_conflict(
+        self,
+        winner: str,
+        winner_key: str | None,
+        loser: str,
+        loser_key: str | None,
+        stats: dict[str, int],
+    ) -> bool:
+        """Save ``loser`` first if overwriting it would lose an edit.
+
+        Returns False when the loser must be left alone: it is a conflict and
+        its copy could not be saved, so overwriting it would destroy the only
+        copy of that edit.
+        """
+        if self.snapshot is None or winner_key is None or loser_key is None:
+            return True
+        if not conflicts.is_conflict(
+            winner,
+            winner_key,
+            loser,
+            loser_key,
+            self.snapshot,
+        ):
+            return True
+        stats["conflicts"] += 1
+        if self.dry_run:
+            self._print(
+                f"Warning: conflict: {loser} changed on both sides; the newer"
+                " copy would win and this one would be kept as a conflict copy",
+            )
+            return True
+        try:
+            saved = conflicts.save(loser, loser_key, self.conflicts_dir)
+        except OSError as e:
+            self._print(
+                f"Error: conflict: unable to save {loser} before replacing it,"
+                f" left it alone: {e}",
+            )
+            stats["errors"] += 1
+            return False
+        self._print(
+            f"Warning: conflict: {loser} changed on both sides; kept the newer"
+            f" copy, saved this one to {saved}",
+        )
+        return True
 
     def sync_group(self, source: str, dests: list[str]) -> dict[str, int]:
         """Sync one fanout group: newest member wins and reaches every other.
@@ -99,6 +167,7 @@ class ApplicationProfile:
         """
         stats = self.new_stats()
         members = self.member_paths(source, dests)
+        keys = self.member_keys(source, dests)
         backup_path = members[0]
         existing = self.existing_members(members)
         if not existing:
@@ -120,11 +189,15 @@ class ApplicationProfile:
                 return stats
 
         if any(os.path.isdir(path) for path in existing):
-            for key, value in self.sync_members_directory(members).items():
+            for key, value in self.sync_members_directory(members, keys).items():
                 stats[key] += value
             return stats
 
-        for key, value in self.sync_members_file(members, backup_path).items():
+        for key, value in self.sync_members_file(
+            members,
+            backup_path,
+            keys,
+        ).items():
             stats[key] += value
         return stats
 
@@ -176,9 +249,11 @@ class ApplicationProfile:
         self,
         members: list[str],
         backup_path: str,
+        keys: list[str] | None = None,
     ) -> dict[str, int]:
         """Sync a group whose members are all regular files."""
         stats = self.new_stats()
+        key_of = dict(zip(members, keys, strict=True)) if keys else {}
         existing = self.existing_members(members)
         if not existing:
             return stats
@@ -203,6 +278,14 @@ class ApplicationProfile:
                             f"Skipping {member}\n  not older than\n  {winner}",
                         )
                     stats["skipped"] += 1
+                    continue
+                if not self.guard_conflict(
+                    winner,
+                    key_of.get(winner),
+                    member,
+                    key_of.get(member),
+                    stats,
+                ):
                     continue
 
             if self.verbose:
@@ -229,7 +312,11 @@ class ApplicationProfile:
 
         return stats
 
-    def sync_members_directory(self, members: list[str]) -> dict[str, int]:
+    def sync_members_directory(
+        self,
+        members: list[str],
+        keys: list[str] | None = None,
+    ) -> dict[str, int]:
         """Merge N directory members entry by entry; newest entry wins.
 
         Every member ends up holding the union of the group's entries. A
@@ -274,7 +361,17 @@ class ApplicationProfile:
             winner_mtime = self.effective_mtime(winner)
             winner_is_dir = os.path.isdir(winner)
 
-            for target, member in zip(targets, members, strict=True):
+            target_keys: list[str | None] = (
+                [os.path.join(key, entry) for key in keys] if keys else
+                [None] * len(members)
+            )
+            winner_key = target_keys[targets.index(winner)]
+            for target, member, target_key in zip(
+                targets,
+                members,
+                target_keys,
+                strict=True,
+            ):
                 if target == winner:
                     continue
                 if member in failed_members:
@@ -283,6 +380,14 @@ class ApplicationProfile:
                     os.path.exists(target)
                     and os.path.isdir(target) == winner_is_dir
                     and self.effective_mtime(target) >= winner_mtime
+                ):
+                    continue
+                if not winner_is_dir and not self.guard_conflict(
+                    winner,
+                    winner_key,
+                    target,
+                    target_key,
+                    stats,
                 ):
                     continue
                 if self.dry_run:

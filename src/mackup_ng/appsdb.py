@@ -19,6 +19,9 @@ from .constants import APPS_DIR
 # built-ins; anything else is resolved from the environment / source_env.
 _ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
 
+# Scalars a unit may carry next to its action sub-table.
+_BLOCK_BASE_KEYS = frozenset({"phase", "restart_service"})
+
 
 @dataclass(frozen=True)
 class Unit:
@@ -404,8 +407,20 @@ class ApplicationsDatabase:
                 files.append(local_path)
             mappings.append((local_path, backup_path))
 
-    def __init__(self) -> None:
-        """Create a ApplicationsDatabase instance."""
+    def _warn(self, message: str) -> None:
+        """Report a problem in a config: print it, and keep it for `check`."""
+        self.warnings.append(message)
+        if not self.quiet:
+            print(utils.colorize_message(f"Warning: {message}"))
+
+    def __init__(self, *, quiet: bool = False) -> None:
+        """Create a ApplicationsDatabase instance.
+
+        Problems found in the configs are printed as warnings and collected in
+        ``warnings``; ``quiet`` only collects them (`mackup check`).
+        """
+        self.quiet: bool = quiet
+        self.warnings: list[str] = []
         # Build the dict that will contain the properties of each application
         self.apps: dict[str, dict[str, str | list[str]]] = {}
         self.app_file_mappings: dict[str, list[tuple[str, str, int]]] = {}
@@ -419,7 +434,8 @@ class ApplicationsDatabase:
             with open(config_file, "rb") as handle:
                 try:
                     data = tomllib.load(handle)
-                except tomllib.TOMLDecodeError:
+                except tomllib.TOMLDecodeError as exc:
+                    self._warn(f"{config_file}: not valid TOML, skipped: {exc}")
                     continue
 
             # The app id is the toml filename without the extension.
@@ -437,22 +453,14 @@ class ApplicationsDatabase:
             self.app_order.append(app_name)
             when = data.get("when")
             if when is not None and not isinstance(when, dict):
-                print(
-                    utils.colorize_message(
-                        f"Warning: {app_name}: top-level [when] must be a table, "
-                        "ignoring",
-                    ),
-                )
+                self._warn(f"{app_name}: top-level [when] must be a table, "
+                        "ignoring")
             self.app_conditions[app_name] = dict(when) if isinstance(when, dict) else {}
             if isinstance(when, dict):
                 bad_keys = conditions.unrecognized_keys(when)
                 if bad_keys:
                     names = ", ".join(sorted(bad_keys))
-                    print(
-                        utils.colorize_message(
-                            f"Warning: {app_name}: unrecognized [when] key(s): {names}",
-                        ),
-                    )
+                    self._warn(f"{app_name}: unrecognized [when] key(s): {names}")
 
             # Fancy display name (falls back to the id)
             self.apps[app_name]["name"] = data.get(
@@ -474,16 +482,24 @@ class ApplicationsDatabase:
                 "application",
             }
             top_block = {k: v for k, v in data.items() if k not in reserved}
+            unknown_top = sorted(
+                key
+                for key in top_block
+                if key not in blocks.ACTION_NAMES and key not in _BLOCK_BASE_KEYS
+            )
+            if unknown_top:
+                self._warn(
+                    f"{app_name}: unknown top-level key(s): "
+                    f"{', '.join(unknown_top)}, ignored",
+                )
             top_action = top_block if blocks.block_action(top_block) else None
 
             def _phase_of(block: dict, app: str = app_name) -> str:
                 phase = block.get("phase", "during")
                 if phase not in ("pre", "during", "post"):
-                    print(
-                        utils.colorize_message(
-                            f"Warning: {app}: unknown phase {phase!r},"
-                            ' treating it as "during"',
-                        ),
+                    self._warn(
+                        f"{app}: unknown phase {phase!r}, treating it as"
+                        ' "during"',
                     )
                     return "during"
                 return str(phase)
@@ -493,12 +509,8 @@ class ApplicationsDatabase:
                 if not isinstance(candidate, dict):
                     continue
                 if "files" not in candidate and blocks.block_action(candidate) is None:
-                    print(
-                        utils.colorize_message(
-                            f"Warning: {app_name}: block has neither files nor "
-                            "an action, skipped",
-                        ),
-                    )
+                    self._warn(f"{app_name}: block has neither files nor "
+                            "an action, skipped")
                     continue
                 raw_blocks.append(candidate)
 
@@ -516,11 +528,7 @@ class ApplicationsDatabase:
             # ignore files.
             ignored = data.get("ignore", legacy.get("ignore", []))
             if not isinstance(ignored, list):
-                print(
-                    utils.colorize_message(
-                        f"Warning: {app_name}: ignore must be a list, ignoring",
-                    ),
-                )
+                self._warn(f"{app_name}: ignore must be a list, ignoring")
                 ignored = []
             self.app_ignores[app_name] = [str(pattern) for pattern in ignored]
 
@@ -571,24 +579,16 @@ class ApplicationsDatabase:
                     bad_keys = conditions.unrecognized_keys(when)
                     if bad_keys:
                         names = ", ".join(sorted(bad_keys))
-                        print(
-                            utils.colorize_message(
-                                f"Warning: {app_name}: unrecognized [when]"
-                                f" key(s) in block: {names}",
-                            ),
-                        )
+                        self._warn(f"{app_name}: unrecognized [when]"
+                                f" key(s) in block: {names}")
                 passed = conditions.block_passes({"when": when})
 
                 unit_files: list[str] = []
                 unit_mappings: list[tuple[str, str]] = []
                 raw_paths = top_paths if entry is None else entry.get("files", [])
                 if not isinstance(raw_paths, list):
-                    print(
-                        utils.colorize_message(
-                            f"Warning: {app_name}: block files must be a list,"
-                            " ignoring them",
-                        ),
-                    )
+                    self._warn(f"{app_name}: block files must be a list,"
+                            " ignoring them")
                     raw_paths = []
                 for path in raw_paths:
                     try:
@@ -597,19 +597,18 @@ class ApplicationsDatabase:
                             env_files,
                         )
                     except KeyError as exc:
-                        print(
-                            utils.colorize_message(
-                                f"Warning: {app_name}: unresolved var {exc} in"
-                                f" {path!r}, skipping",
-                            ),
-                        )
+                        self._warn(f"{app_name}: unresolved var {exc} in"
+                                f" {path!r}, skipping")
                         continue
-                    self._register_exprs(
-                        local_expr,
-                        backup_expr,
-                        unit_files,
-                        unit_mappings,
-                    )
+                    try:
+                        self._register_exprs(
+                            local_expr,
+                            backup_expr,
+                            unit_files,
+                            unit_mappings,
+                        )
+                    except ValueError as exc:
+                        self._warn(f"{app_name}: {exc}, skipping")
                 if is_top:
                     for src, dest in data.get("mapped_files", {}).items():
                         try:
@@ -619,19 +618,18 @@ class ApplicationsDatabase:
                                 env_files,
                             )
                         except KeyError as exc:
-                            print(
-                                utils.colorize_message(
-                                    f"Warning: {app_name}: unresolved var {exc}"
-                                    f" in {src!r}, skipping",
-                                ),
-                            )
+                            self._warn(f"{app_name}: unresolved var {exc}"
+                                    f" in {src!r}, skipping")
                             continue
-                        self._register_exprs(
-                            local_expr,
-                            backup_expr,
-                            unit_files,
-                            unit_mappings,
-                        )
+                        try:
+                            self._register_exprs(
+                                local_expr,
+                                backup_expr,
+                                unit_files,
+                                unit_mappings,
+                            )
+                        except ValueError as exc:
+                            self._warn(f"{app_name}: {exc}, skipping")
 
                 units.append(
                     Unit(

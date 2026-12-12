@@ -9,7 +9,13 @@ Usage:
   mackup-ng [options] show <application>
   mackup-ng [options] info <path>...
   mackup-ng [options] init <path>
-  mackup-ng [options] sync
+  mackup-ng [options] sync [<application>...]
+  mackup-ng [options] status [<application>...]
+  mackup-ng [options] add [--app=<id>] <path>...
+  mackup-ng [options] forget [--app=<id>] <path>...
+  mackup-ng [options] check
+  mackup-ng [options] trash
+  mackup-ng [options] restore <path>...
   mackup-ng [options] mark <marker>
   mackup-ng [options] unmark <marker>
   mackup-ng [options] markers
@@ -25,6 +31,7 @@ Options:
   -n --dry-run              Show steps without executing.
   -v --verbose              Show additional details.
   -c --config-file=<path>   Specify custom config file path.
+  --app=<id>                Custom application config to edit [default: local].
   --version                 Show version.
 
 Modes of action:
@@ -38,6 +45,16 @@ Modes of action:
        the settings already in the backup folder.
  - mackup-ng sync: synchronize local and remote config files in both directions.
        Runs each config's action blocks (pre before / post after its file sync).
+       Name applications to sync only those.
+ - mackup-ng status: show what the next sync would back up, restore, merge
+       or delete, and which files changed on both sides (conflicts).
+ - mackup-ng add: start syncing a file or folder from your home directory, by
+       adding it to a custom application config (local.toml unless --app).
+ - mackup-ng forget: stop syncing a path added that way. Files are left alone.
+ - mackup-ng check: validate config.toml and every application, ignore and
+       marker config; exits non-zero when it finds a problem.
+ - mackup-ng trash: list what syncs deleted or replaced (conflict copies).
+ - mackup-ng restore: bring a deleted file or a conflict copy back.
  - mackup-ng mark: set a machine-local marker (e.g. backup, low-resource).
  - mackup-ng unmark: remove a machine-local marker.
  - mackup-ng markers: list known and active markers.
@@ -68,15 +85,20 @@ from . import (
     blocks,
     conditions,
     conflicts,
+    custom,
     dconf,
     deletions,
     hooks,
     ignore,
     info,
-    mapping,
+    recovery,
+    status,
     synclog,
     update,
     utils,
+)
+from . import (
+    check as check_cmd,
 )
 from . import (
     init as init_cmd,
@@ -85,6 +107,7 @@ from .application import ApplicationProfile
 from .appsdb import ApplicationsDatabase
 from .constants import VERSION
 from .mackup import Mackup
+from .syncplan import build_sync_plan, plan_sync
 
 
 def header(text: str) -> str:
@@ -140,29 +163,112 @@ def get_action_label(stats: dict[str, int]) -> str | None:
     return "Skipped"
 
 
-def build_sync_plan(
+def requested_apps(
     app_db: ApplicationsDatabase,
-    apps_to_sync: set[str],
-) -> tuple[list[mapping.Pair], list[mapping.Eviction]]:
-    """Collect every selected app's pairs in read order and resolve them.
+    names: list[str] | None,
+) -> set[str] | None:
+    """The application ids named on the command line; None when none were."""
+    if not names:
+        return None
+    unknown = sorted(set(names) - app_db.get_app_names())
+    if unknown:
+        die(f"Unsupported application(s): {', '.join(unknown)}")
+    return set(names)
 
-    A config whose top-level ``[when]`` does not hold on this machine declares
-    nothing, so it never claims — or evicts — a destination.
-    """
-    entries = [
-        mapping.Pair(
-            source=backup,
-            dest=local,
-            owner_app=app_name,
-            owner_slot=slot,
+
+def selected_apps(mckp: Mackup, requested: set[str] | None) -> set[str]:
+    """The configs to sync: config.toml's selection, narrowed to a request."""
+    selected = mckp.get_apps_to_backup()
+    if requested is None:
+        return selected
+    for name in sorted(requested - selected):
+        print(
+            utils.colorize_message(
+                f"Warning: {name} is not selected for sync in config.toml,"
+                " skipping it",
+            ),
         )
-        for app_name in app_db.get_app_order()
-        if app_name in apps_to_sync
-        and app_db.app_has_sync(app_name)
-        and app_db.config_enabled(app_name)
-        for local, backup, slot in app_db.get_file_mappings(app_name)
-    ]
-    return mapping.build_pairs(entries)
+    return selected & requested
+
+
+def run_custom_edit(
+    args: dict[str, Any],
+    app_db: ApplicationsDatabase,
+    mckp: Mackup,
+    dry_run: bool,
+) -> None:
+    """`mackup add` / `mackup forget`: edit a custom application config."""
+    app_id: str = args["--app"] or custom.DEFAULT_APP
+    adding = bool(args["add"])
+    failed = False
+    for requested_path in args["<path>"]:
+        try:
+            rel = custom.home_relative(requested_path)
+        except custom.EditError as exc:
+            print(utils.colorize_message(f"Error: {exc}"))
+            failed = True
+            continue
+        shown = f"~/{rel}"
+        if adding:
+            if not os.path.lexists(os.path.join(os.environ["HOME"], rel)):
+                print(utils.colorize_message(f"Error: {shown} does not exist"))
+                failed = True
+                continue
+            owner = covering_app(app_db, rel)
+            if owner is not None and owner[0] != app_id:
+                print(
+                    utils.colorize_message(
+                        f"Skipping {shown}: already synced by {owner[0]}"
+                        f" (as ~/{owner[1]})",
+                    ),
+                )
+                continue
+        try:
+            path = (
+                custom.add(app_id, rel, dry_run=dry_run)
+                if adding
+                else custom.forget(app_id, rel, dry_run=dry_run)
+            )
+        except custom.EditError as exc:
+            hint = ""
+            if not adding:
+                listed = custom.custom_configs_listing(rel)
+                if listed:
+                    hint = f" (it is listed by: {', '.join(listed)}; use --app)"
+            print(utils.colorize_message(f"Error: {exc}{hint}"))
+            failed = True
+            continue
+        verb = ("Would add" if dry_run else "Added") if adding else (
+            "Would forget" if dry_run else "Forgot"
+        )
+        print(utils.colorize_message(f"{verb} {shown} in {path}"))
+    if adding and not dry_run and not failed:
+        # Re-read the configs: the application may have just been created.
+        if app_id not in mckp.get_apps_to_backup():
+            print(
+                utils.colorize_message(
+                    f"Warning: {app_id} is not selected for sync: add it to"
+                    " applications.sync (or remove it from applications.ignore)"
+                    " in config.toml",
+                ),
+            )
+        else:
+            print("Run `mackup sync` to back it up.")
+    if not adding and not dry_run and not failed:
+        print("The copy in the backup folder was left in place.")
+    if failed:
+        sys.exit(1)
+
+
+def covering_app(app_db: ApplicationsDatabase, rel: str) -> tuple[str, str] | None:
+    """The (app, path) already syncing ``rel`` itself or a folder above it."""
+    for app_name in app_db.get_app_order():
+        if not app_db.config_enabled(app_name):
+            continue
+        for local, _backup, _slot in app_db.get_file_mappings(app_name):
+            if rel == local or rel.startswith(local + os.sep):
+                return app_name, local
+    return None
 
 
 def main() -> None:
@@ -207,6 +313,17 @@ def main() -> None:
                 ),
             )
             return
+
+    if args["check"]:
+        # Before Mackup(): a broken config.toml is something to report here,
+        # not a reason to stop.
+        problems = check_cmd.run(config_file)
+        for problem in problems:
+            print(utils.colorize_message(f"Warning: {problem}"))
+        if problems:
+            die(f"{len(problems)} problem(s) found")
+        print(utils.colorize_message("No problems found"))
+        return
 
     mckp: Mackup = Mackup(config_file)
     app_db: ApplicationsDatabase = ApplicationsDatabase()
@@ -268,7 +385,7 @@ def main() -> None:
     # mackup show <application>
     elif args["show"]:
         mckp.check_for_usable_environment()
-        requested_app_name: str = args["<application>"]
+        requested_app_name: str = args["<application>"][0]
 
         # Make sure the app exists
         if requested_app_name not in app_db.get_app_names():
@@ -395,9 +512,12 @@ def main() -> None:
 
         role = hooks.machine_role()
         dconf_enabled = not hooks.has_marker("no-dconf")
+        # `mackup sync <app>...` syncs (and runs the blocks of) only those
+        # configs; dconf belongs to no config, so a partial run leaves it be.
+        requested = requested_apps(app_db, args["<application>"])
 
         # On the source machine, dump tracked dconf paths so they get synced out.
-        if role == "backup" and dconf_enabled:
+        if role == "backup" and dconf_enabled and requested is None:
             dconf.dump_all(dry_run)
 
         # Per config (sorted by id): pre-blocks -> file sync -> post-blocks,
@@ -406,12 +526,18 @@ def main() -> None:
         # The sync plan itself is resolved ONCE, globally, across every
         # selected app (in config read order), so an override in one config
         # can displace a pair declared by another.
-        to_backup = mckp.get_apps_to_backup()
-        pairs, evictions = build_sync_plan(app_db, to_backup)
-        groups, orphans = mapping.group_by_source(pairs, evictions)
+        to_backup = selected_apps(mckp, requested)
+        plan = plan_sync(mckp, app_db, to_backup, prefer_backup=bool(args["init"]))
+        groups = plan.groups
+        groups_by_slot = plan.groups_by_slot
+        active_groups = plan.active_groups
+        snapshot = plan.snapshot
+        deletion_plan = plan.deletion_plan
+        home = os.environ["HOME"]
+        backup_root = mckp.mackup_folder
 
         if verbose:
-            for eviction in evictions:
+            for eviction in plan.evictions:
                 print(
                     utils.colorize_message(
                         f"{eviction.evicted.dest} <- {eviction.evicted.source} "
@@ -419,8 +545,8 @@ def main() -> None:
                         f"{eviction.winner.owner_app}",
                     ),
                 )
-            reported_orphans = set(orphans)
-            for orphan in orphans:
+            reported_orphans = set(plan.orphans)
+            for orphan in plan.orphans:
                 print(
                     utils.colorize_message(
                         f"{orphan} has no destination, left untouched",
@@ -445,54 +571,6 @@ def main() -> None:
                         ),
                     )
 
-        # A group is synced in the slot of the config that won its last
-        # destination — the config whose declaration actually decided it.
-        owners = mapping.group_owners(pairs)
-        groups_by_slot: dict[tuple[str, int], list[tuple[str, list[str]]]] = {}
-        for source, dests in groups.items():
-            groups_by_slot.setdefault(owners[source], []).append((source, dests))
-
-        # Deletions are decided before any file moves, against what this
-        # machine saw at its last sync, for exactly the groups this run syncs.
-        passing_slots = {
-            (app_name, unit.slot)
-            for app_name in to_backup
-            if app_db.app_has_sync(app_name) and app_db.config_enabled(app_name)
-            for unit in app_db.get_units(app_name)
-            if unit.passed
-        }
-        base_globs = ignore.load_globs()
-        active_groups = {
-            source: (
-                dests,
-                base_globs + tuple(app_db.get_ignore_patterns(owners[source][0])),
-            )
-            for source, dests in groups.items()
-            if owners[source] in passing_slots
-        }
-        home = os.environ["HOME"]
-        backup_root = mckp.mackup_folder
-        tombstones = deletions.legacy_tombstones(
-            backup_root,
-            groups,
-            ApplicationProfile.normalize_relative_path,
-        )
-        tombstones.update(deletions.load_tombstones(backup_root))
-        snapshot = deletions.load_snapshot()
-        deletion_plan = [
-            deletion
-            for source, (dests, globs) in active_groups.items()
-            for deletion in deletions.plan_group(
-                backup_root,
-                home,
-                source,
-                dests,
-                snapshot=snapshot,
-                tombstones=tombstones,
-                globs=globs,
-                prefer_backup=bool(args["init"]),
-            )
-        ]
         doomed = deletions.victim_count(deletion_plan)
         if doomed > deletions.CONFIRM_THRESHOLD:
             for deletion in deletion_plan:
@@ -516,6 +594,8 @@ def main() -> None:
         conflicts_dir = conflicts.run_dir(backup_root)
         total_conflicts = 0
         for app_name in sorted(app_db.get_app_names()):
+            if requested is not None and app_name not in requested:
+                continue
             if not app_db.config_enabled(app_name):
                 if verbose:
                     print(
@@ -631,7 +711,7 @@ def main() -> None:
             deletions.save_snapshot(snapshot)
 
         # On consumer machines, load the synced dconf dumps into dconf.
-        if role == "restore" and dconf_enabled:
+        if role == "restore" and dconf_enabled and requested is None:
             dconf.load_all(dry_run)
 
         # Last thing in a real run: one line if a newer release is out. A dry
@@ -640,6 +720,59 @@ def main() -> None:
             notice = update.check(VERSION, verbose=verbose)
             if notice:
                 print(utils.colorize_message(notice))
+
+    # mackup status [<application>...]
+    elif args["status"]:
+        mckp.check_for_usable_environment()
+        to_check = selected_apps(
+            mckp,
+            requested_apps(app_db, args["<application>"]),
+        )
+        plan = plan_sync(mckp, app_db, to_check)
+        print("\n".join(status.render(status.collect(mckp, app_db, plan))))
+
+    # mackup add / forget [--app=<id>] <path>...
+    elif args["add"] or args["forget"]:
+        mckp.check_for_usable_environment()
+        run_custom_edit(args, app_db, mckp, dry_run)
+
+    # mackup trash
+    elif args["trash"]:
+        mckp.check_for_usable_environment()
+        runs = recovery.list_runs(mckp.mackup_folder)
+        print("\n".join(recovery.report(runs, verbose)))
+
+    # mackup restore <path>...
+    elif args["restore"]:
+        mckp.check_for_usable_environment()
+        runs = recovery.list_runs(mckp.mackup_folder)
+        home = os.environ["HOME"]
+        missing = False
+        for requested_path in args["<path>"]:
+            rel = recovery.relative_request(requested_path, home, mckp.mackup_folder)
+            found = recovery.find(runs, rel)
+            if found is None:
+                print(
+                    utils.colorize_message(
+                        f"Error: nothing saved for {requested_path} in the trash",
+                    ),
+                )
+                missing = True
+                continue
+            _count, lines = recovery.restore(
+                found,
+                mckp.mackup_folder,
+                home,
+                dry_run=dry_run,
+            )
+            for line in lines:
+                print(utils.colorize_message(line))
+            if found.side == deletions.BACKUP and not dry_run:
+                print("Run `mackup sync` to bring it back to this machine too.")
+            # The run it came from may now hold less (or nothing): re-read it.
+            runs = recovery.list_runs(mckp.mackup_folder)
+        if missing:
+            sys.exit(1)
 
     # mackup mark <marker> / unmark <marker> / markers
     elif args["mark"] or args["unmark"] or args["markers"]:

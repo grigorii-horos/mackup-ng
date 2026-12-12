@@ -402,10 +402,15 @@ class ApplicationProfile:
                     continue
                 if member in failed_members:
                     continue
+                # A directory entry carries no content of its own — its files
+                # are entries too — so one that exists on both sides is in
+                # step whatever its mtime says. That mtime moves on its own
+                # whenever a file inside is written, so comparing it made
+                # every synced directory look changed again on the next run.
                 if (
                     os.path.exists(target)
                     and os.path.isdir(target) == winner_is_dir
-                    and self.effective_mtime(target) >= winner_mtime
+                    and (winner_is_dir or self.effective_mtime(target) >= winner_mtime)
                 ):
                     continue
                 if not winner_is_dir and self.same_content(winner, target):

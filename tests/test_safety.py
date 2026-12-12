@@ -82,6 +82,19 @@ def test_same_content_inside_a_directory(profile):
     assert (backup / ".app" / "a").stat().st_mtime == OLD + 100
 
 
+def test_a_newer_subdirectory_mtime_alone_is_not_a_change(profile):
+    home, backup, make = profile
+    put(home / ".app" / "sub" / "a", "x", OLD)
+    make().sync_group(".app", [".app"])
+    # Writing inside a directory moves its mtime: that is not content.
+    os.utime(backup / ".app" / "sub", (OLD + 500, OLD + 500))
+
+    stats = make().sync_group(".app", [".app"])
+
+    assert stats["synchronized"] == 0
+    assert stats["skipped"] == 1
+
+
 # ------------------------------------------------------------ risky deletions
 
 

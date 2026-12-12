@@ -52,4 +52,3 @@ MARKERS_DEFS_DIRNAME: str = "markers"  # package built-ins
 DOCUMENTATION_URL: str = (
     "https://github.com/grigorii-horos/mackup-ng/blob/master/doc/README.md"
 )
-

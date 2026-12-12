@@ -149,10 +149,29 @@ than this one — an outdated machine is how a bug fixed everywhere else can
 still delete files on all of them. A machine too old to record itself is
 listed with an unknown version, known from its tombstones.
 
+`mackup-ng diff [--saved] <path>...`
+
+Show how a path differs from its backup copy, as a unified diff from the
+backup to your home directory (a directory is compared file by file). With
+`--saved`, compare it with the newest version in the trash — a conflict copy,
+say — to decide whether a `restore` is worth it. Exits with status 1 when
+anything differs.
+
+`mackup-ng schedule enable|disable|status [--every=<minutes>]`
+
+Run `mackup-ng sync --notify` periodically, every 60 minutes unless
+`--every` says otherwise: a systemd user timer (`mackup-sync.timer`) on
+Linux, a launchd agent on macOS. Nobody answers questions on a timer, so a
+sync that would need a confirmation (many or risky deletions) stops without
+deleting anything, and `--notify` tells you with a desktop notification —
+as it does for conflicts and errors. `--notify` works on a manual `sync`
+too.
+
 `mackup-ng trash` / `mackup-ng restore <path>...`
 
 List what syncs deleted or replaced (`-v` lists the files), and bring a path
-back. `restore` takes the newest saved copy, moves whatever is in its place to
+back. `mackup-ng trash --purge [--older-than=<days>]` deletes the runs older
+than 90 days (or the given number) for good, after asking. `restore` takes the newest saved copy, moves whatever is in its place to
 the trash first, and gives the restored file a fresh modification time so the
 next sync spreads it rather than overwriting it.
 

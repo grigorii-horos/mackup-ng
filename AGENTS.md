@@ -271,6 +271,19 @@ group (`↑ ↓ ⇄ ! ✗`).
   `ApplicationsDatabase.warnings` (`_warn` both prints and collects; build it
   with `quiet=True` to only collect) — route any new config warning in
   `appsdb.py` through `self._warn`, or `check` will not see it.
+- `mackup diff [--saved] <path>...` (`diff.py`) resolves the path with
+  `info.find_match` and diffs backup → home; `--saved` diffs the newest
+  trash/conflict version (`recovery.find`) → current copy.
+- `mackup schedule enable|disable|status` (`schedule.py`) writes a systemd
+  user service+timer (`mackup-sync.*`) or a launchd plist, running
+  `mackup-ng sync --notify`. `--notify` (`notify.py`: notify-send /
+  osascript / termux-notification, failures silent) fires on conflicts,
+  errors, and any non-zero exit — `main()` wraps `dispatch()` for that.
+- docopt quirk: a help line that *starts* with `--flag` (even in "Modes of
+  action") is parsed as a second option definition and breaks parsing. Keep
+  `--flags` off the start of lines outside the Options section.
+- `mackup trash --purge [--older-than=<days>]` deletes runs whose name-stamp
+  is older than N days (default 90), after confirming.
 - `mackup trash` / `mackup restore <path>...` (`recovery.py`) list and undo
   runs in `.mackup-trash/` and `.mackup-conflicts/`. A restored file gets a
   fresh mtime (it must win the next sync); whatever it replaces is moved to

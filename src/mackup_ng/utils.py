@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -61,6 +62,11 @@ def style_text(text: str, color: str = "", bold: bool = False) -> str:
     if color:
         prefix += color
     return f"{prefix}{text}{AnsiColor.RESET}"
+
+
+def strip_ansi(text: str) -> str:
+    """``text`` without terminal color codes (for notifications, logs)."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def colorize_message(message: str) -> str:

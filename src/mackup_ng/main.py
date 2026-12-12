@@ -15,6 +15,8 @@ Usage:
   mackup-ng [options] forget [--app=<id>] <path>...
   mackup-ng [options] check
   mackup-ng [options] trash
+  mackup-ng [options] diff <path>...
+  mackup-ng [options] schedule (enable|disable|status)
   mackup-ng [options] restore <path>...
   mackup-ng [options] hosts
   mackup-ng [options] mark <marker>
@@ -33,6 +35,12 @@ Options:
   -v --verbose              Show additional details.
   -c --config-file=<path>   Specify custom config file path.
   --app=<id>                Custom application config to edit [default: local].
+  --notify                  Send a desktop notification on conflicts, errors
+                            or a sync stopped for confirmation.
+  --purge                   Delete trash runs for good (with trash).
+  --older-than=<days>       Age of the runs --purge deletes [default: 90].
+  --saved                   Diff against the newest saved (trash) version.
+  --every=<minutes>         How often the scheduled sync runs [default: 60].
   --version                 Show version.
 
 Modes of action:
@@ -54,7 +62,12 @@ Modes of action:
  - mackup-ng forget: stop syncing a path added that way. Files are left alone.
  - mackup-ng check: validate config.toml and every application, ignore and
        marker config; exits non-zero when it finds a problem.
- - mackup-ng trash: list what syncs deleted or replaced (conflict copies).
+ - mackup-ng trash: list what syncs deleted or replaced (conflict copies);
+       with --purge, delete the runs older than --older-than days for good.
+ - mackup-ng diff: show how a path differs from its backup copy (or, with
+       the --saved option, from the newest version in the trash).
+ - mackup-ng schedule: run `sync --notify` periodically (systemd user timer
+       on Linux, launchd agent on macOS), or remove / show that schedule.
  - mackup-ng restore: bring a deleted file or a conflict copy back.
  - mackup-ng hosts: list the machines sharing the backup, their mackup-ng
        version and last sync.
@@ -95,7 +108,9 @@ from . import (
     hosts,
     ignore,
     info,
+    notify,
     recovery,
+    schedule,
     status,
     synclog,
     update,
@@ -103,6 +118,9 @@ from . import (
 )
 from . import (
     check as check_cmd,
+)
+from . import (
+    diff as diff_cmd,
 )
 from . import (
     init as init_cmd,
@@ -264,6 +282,92 @@ def run_custom_edit(
         sys.exit(1)
 
 
+def purge_trash(runs: list[recovery.Run], older_than: str, dry_run: bool) -> None:
+    """`mackup trash --purge`: delete the old runs for good, after asking."""
+    try:
+        days = float(older_than)
+    except ValueError:
+        die(f"--older-than must be a number of days, got {older_than!r}")
+    old = recovery.expired(runs, days)
+    if not old:
+        print(f"Nothing in the trash is older than {older_than} day(s).")
+        return
+    count = sum(len(run.files) for run in old)
+    for run in old:
+        print(f"{run.name}  {len(run.files)} file(s), {run.kind}")
+    if not dry_run and not utils.confirm(
+        f"Delete these {len(old)} run(s), {count} file(s), for good?",
+    ):
+        die("Nothing was deleted.")
+    removed = recovery.purge(old, dry_run)
+    verb = "Would delete" if dry_run else "Deleted"
+    print(utils.colorize_message(f"{verb} {removed} file(s) from the trash"))
+
+
+def run_diff(
+    args: dict[str, Any],
+    mckp: Mackup,
+    app_db: ApplicationsDatabase,
+) -> bool:
+    """`mackup diff`: print the differences; True when there were any."""
+    home = os.environ["HOME"]
+    backup_root = mckp.mackup_folder
+    differs = False
+    if args["--saved"]:
+        runs = recovery.list_runs(backup_root)
+        for requested in args["<path>"]:
+            rel = recovery.relative_request(requested, home, backup_root)
+            found = recovery.find(runs, rel)
+            if found is None:
+                print(utils.colorize_message(f"Error: nothing saved for {requested}"))
+                differs = True
+                continue
+            saved = os.path.join(found.run.path, found.side, found.rel)
+            base = home if found.side == deletions.HOME else backup_root
+            current_label = (
+                f"~/{found.rel}" if found.side == deletions.HOME else
+                f"<backup>/{found.rel}"
+            )
+            lines = diff_cmd.compare(
+                saved,
+                os.path.join(base, found.rel),
+                f"saved {found.run.name}/{found.rel}",
+                current_label,
+            )
+            differs = differs or bool(lines)
+            print("\n".join(lines) if lines else f"{current_label}: no differences")
+        return differs
+    pairs, _ = build_sync_plan(app_db, mckp.get_apps_to_backup())
+    ctx = info.build_context(
+        mckp,
+        app_db,
+        pairs,
+        deletions.load_tombstones(backup_root),
+        {},
+    )
+    globs = ignore.load_globs()
+    for requested in args["<path>"]:
+        match = info.find_match(requested, ctx)
+        if match is None:
+            print(
+                utils.colorize_message(
+                    f"Error: {requested} is not managed by any config",
+                ),
+            )
+            differs = True
+            continue
+        lines = diff_cmd.compare(
+            os.path.join(backup_root, match.source),
+            os.path.join(home, match.dest),
+            f"<backup>/{match.source}",
+            f"~/{match.dest}",
+            globs + tuple(app_db.get_ignore_patterns(match.app)),
+        )
+        differs = differs or bool(lines)
+        print("\n".join(lines) if lines else f"~/{match.dest}: no differences")
+    return differs
+
+
 def covering_app(app_db: ApplicationsDatabase, rel: str) -> tuple[str, str] | None:
     """The (app, path) already syncing ``rel`` itself or a folder above it."""
     for app_name in app_db.get_app_order():
@@ -294,6 +398,17 @@ def main() -> None:
         return
 
     args: dict[str, Any] = docopt(docstring, version=f"mackup-ng {VERSION}")
+
+    try:
+        dispatch(args)
+    except SystemExit as exc:
+        if args["--notify"] and exc.code not in (0, None):
+            notify.send(f"Sync stopped: {utils.strip_ansi(str(exc.code))}")
+        raise
+
+
+def dispatch(args: dict[str, Any]) -> None:
+    """Run the command docopt parsed."""
 
     if args["--force"] and args["--force-no"]:
         die("Options --force and --force-no are mutually exclusive.")
@@ -601,6 +716,7 @@ def main() -> None:
         log_entries: dict[str, dict] = {}
         conflicts_dir = conflicts.run_dir(backup_root)
         total_conflicts = 0
+        total_errors = 0
         for app_name in sorted(app_db.get_app_names()):
             if requested is not None and app_name not in requested:
                 continue
@@ -675,6 +791,7 @@ def main() -> None:
             report_config(pretty_name, stats, tally)
             if stats is not None:
                 total_conflicts += stats["conflicts"]
+                total_errors += stats["errors"]
 
         if deletion_stats["deleted"]:
             verb = "Would delete" if dry_run else "Deleted"
@@ -726,6 +843,16 @@ def main() -> None:
         for warning in hosts.warnings(backup_root, VERSION):
             print(utils.colorize_message(warning))
 
+        if args["--notify"]:
+            problems = []
+            if total_conflicts:
+                problems.append(f"{total_conflicts} conflict(s), see `mackup trash`")
+            errors = total_errors + deletion_stats["errors"]
+            if errors:
+                problems.append(f"{errors} error(s)")
+            if problems:
+                notify.send("Sync finished with " + ", ".join(problems))
+
         # Last thing in a real run: one line if a newer release is out. A dry
         # run stays side-effect free, so it neither fetches nor writes a cache.
         if not dry_run:
@@ -734,7 +861,8 @@ def main() -> None:
                 print(utils.colorize_message(notice))
 
     # mackup status [<application>...]
-    elif args["status"]:
+    # (`schedule status` sets "status" too: it is handled further down.)
+    elif args["status"] and not args["schedule"]:
         mckp.check_for_usable_environment()
         to_check = selected_apps(
             mckp,
@@ -757,7 +885,35 @@ def main() -> None:
     elif args["trash"]:
         mckp.check_for_usable_environment()
         runs = recovery.list_runs(mckp.mackup_folder)
-        print("\n".join(recovery.report(runs, verbose)))
+        if args["--purge"]:
+            purge_trash(runs, args["--older-than"], dry_run)
+        else:
+            print("\n".join(recovery.report(runs, verbose)))
+
+    # mackup diff [--saved] <path>...
+    elif args["diff"]:
+        mckp.check_for_usable_environment()
+        if run_diff(args, mckp, app_db):
+            sys.exit(1)
+
+    # mackup schedule (enable|disable|status)
+    elif args["schedule"]:
+        try:
+            minutes = int(args["--every"])
+            timer = schedule.plan_for_this_machine(minutes)
+            if args["enable"]:
+                lines = schedule.enable(timer, dry_run)
+            elif args["disable"]:
+                lines = schedule.disable(timer, dry_run)
+            else:
+                lines = schedule.status(timer)
+        except ValueError:
+            die(f"--every must be a number of minutes, got {args['--every']!r}")
+        except schedule.ScheduleError as exc:
+            die(f"Error: {exc}")
+        print("\n".join(lines))
+        if args["enable"] and not dry_run:
+            print(f"mackup-ng will sync every {minutes} minute(s).")
 
     # mackup restore <path>...
     elif args["restore"]:

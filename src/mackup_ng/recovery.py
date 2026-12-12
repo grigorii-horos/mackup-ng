@@ -60,6 +60,35 @@ def list_runs(backup_root: str) -> list[Run]:
     return runs
 
 
+def run_time(run: Run) -> float | None:
+    """When a run was written, from its ``<YYYYmmdd-HHMMSS>-<host>`` name."""
+    try:
+        return time.mktime(time.strptime(run.name[:15], "%Y%m%d-%H%M%S"))
+    except ValueError:
+        return None
+
+
+def expired(runs: list[Run], days: float, now: float | None = None) -> list[Run]:
+    """The runs older than ``days``; a run with an unreadable name never is."""
+    now = time.time() if now is None else now
+    cutoff = now - days * 24 * 3600
+    return [
+        run
+        for run in runs
+        if (stamp := run_time(run)) is not None and stamp < cutoff
+    ]
+
+
+def purge(runs: list[Run], dry_run: bool = False) -> int:
+    """Delete whole runs for good; return how many files went with them."""
+    removed = 0
+    for run in runs:
+        if not dry_run:
+            shutil.rmtree(run.path, ignore_errors=True)
+        removed += len(run.files)
+    return removed
+
+
 def report(runs: list[Run], verbose: bool) -> list[str]:
     """Lines for `mackup trash`."""
     if not runs:

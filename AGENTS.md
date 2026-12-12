@@ -147,6 +147,18 @@ path is the source. Two consequences:
   the backup folder (`ApplicationProfile.guard_conflict`, per file and per
   directory entry). Newest still wins; no snapshot entry → no conflict. If
   the copy cannot be saved, the loser is left alone.
+- **Same content** (`ApplicationProfile.same_content`): two regular files
+  with identical bytes are never copied over each other; the older mtime is
+  moved up to the winner's (not on a dry run). Checked before conflicts.
+- **Risky deletions** (`deletions.risks`): besides more than
+  `CONFIRM_THRESHOLD` victims, a sync asks first when a deletion hits
+  mackup's own config dir, or when one other host decided
+  `REMOTE_CONFIRM_THRESHOLD` (5) or more of them.
+- **Hosts** (`hosts.py`): every real sync writes
+  `.mackup-hosts/<host>.json` (`version`, `os`, `last_sync`) in the backup
+  folder and warns about hosts active within `STALE_AFTER` (90 days) that run
+  an older release. `mackup hosts` lists them, plus hosts known only from
+  their tombstone file (version unknown).
 
 ## Processing Order
 

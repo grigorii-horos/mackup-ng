@@ -5,6 +5,7 @@ An Application Profile contains all the information about an application in
 Mackup. Name, files, ...
 """
 
+import filecmp
 import math
 import os
 from collections.abc import Callable
@@ -104,6 +105,28 @@ class ApplicationProfile:
             "errors": 0,
             "conflicts": 0,
         }
+
+    def same_content(self, winner: str, member: str) -> bool:
+        """True when two regular files hold the same bytes.
+
+        Then nothing needs copying: only the older modification time is moved
+        up to the winner's (not on a dry run), so the pair stops looking out
+        of step without a byte being rewritten — and `status` stays quiet
+        about files whose timestamps alone differ.
+        """
+        if not (os.path.isfile(winner) and os.path.isfile(member)):
+            return False
+        try:
+            if not filecmp.cmp(winner, member, shallow=False):
+                return False
+            if not self.dry_run:
+                stat = os.stat(winner)
+                os.utime(member, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        except OSError:
+            return False
+        if self.verbose:
+            self._print(f"Skipping {member}\n  same content as\n  {winner}")
+        return True
 
     @staticmethod
     def member_keys(source: str, dests: list[str]) -> list[str]:
@@ -279,6 +302,9 @@ class ApplicationProfile:
                         )
                     stats["skipped"] += 1
                     continue
+                if self.same_content(winner, member):
+                    stats["skipped"] += 1
+                    continue
                 if not self.guard_conflict(
                     winner,
                     key_of.get(winner),
@@ -381,6 +407,8 @@ class ApplicationProfile:
                     and os.path.isdir(target) == winner_is_dir
                     and self.effective_mtime(target) >= winner_mtime
                 ):
+                    continue
+                if not winner_is_dir and self.same_content(winner, target):
                     continue
                 if not winner_is_dir and not self.guard_conflict(
                     winner,

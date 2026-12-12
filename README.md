@@ -140,6 +140,15 @@ unresolved `${VAR}`s, absolute paths, and application ids in
 `applications.sync` / `ignore` that no config defines. Exits with status 1
 when it finds a problem, so it also works in CI or a pre-commit hook.
 
+`mackup-ng hosts`
+
+List the machines that share the backup folder: their mackup-ng version, OS
+and last sync. Every sync records its machine in `.mackup-hosts/` and warns
+about a machine (active in the last 90 days) that runs an older mackup-ng
+than this one — an outdated machine is how a bug fixed everywhere else can
+still delete files on all of them. A machine too old to record itself is
+listed with an unknown version, known from its tombstones.
+
 `mackup-ng trash` / `mackup-ng restore <path>...`
 
 List what syncs deleted or replaced (`-v` lists the files), and bring a path
@@ -233,7 +242,11 @@ deleted locally (the storage backend may not have finished downloading).
 A machine with no snapshot yet (the first sync, a fresh install) detects no
 deletions of its own. A destination whose parent directory is gone (a removed
 Firefox profile, say) counts as unavailable, not deleted. When one sync would
-delete more than 20 files it asks first; `--force` answers yes, while
+delete more than 20 files it asks first — and so it does, whatever the
+number, when a deletion would remove one of mackup-ng's own configs
+(`~/.config/mackup`, where losing an application config silently stops a
+whole set of files from syncing) or when 5 or more of them were decided by a
+single other machine; `--force` answers yes, while
 `--force-no` or a run without a terminal aborts the sync before anything is
 touched. `mackup-ng info <path>` reports which machine deleted a file and when.
 
@@ -241,6 +254,13 @@ The `mackup rm` command of earlier versions is gone. Its `.mackup-deletions`
 log is still honored as tombstones (dated by the log's modification time) and
 is left untouched, so machines on an older version keep working; delete it by
 hand once every machine is upgraded.
+
+### Same content
+
+Two copies with the same bytes are in sync whatever their timestamps say:
+nothing is copied, only the older modification time is moved up to the
+newer one. So a file that was merely touched, or copied without keeping its
+time, is neither rewritten nor reported by `mackup-ng status`.
 
 ### Conflicts
 

@@ -53,6 +53,9 @@ TOMBSTONE_TTL: float = 90 * 24 * 3600
 CLOCK_SKEW_MARGIN: float = 3600
 # More files than this in one run, and the sync asks before deleting any.
 CONFIRM_THRESHOLD: int = 20
+# A deletion decided on another machine is taken on trust, so the bar is
+# lower: this many files deleted by one other host, and the sync asks first.
+REMOTE_CONFIRM_THRESHOLD: int = 5
 
 # fingerprint() of a path that exists but is not a regular file.
 OTHER: str = "other"
@@ -398,6 +401,41 @@ def _victims(members: list[Member], rel: str) -> list[Victim]:
         )
         for m in members
     ]
+
+
+def _under(key: str, folder: str) -> bool:
+    key, folder = os.path.normpath(key), os.path.normpath(folder)
+    return key == folder or key.startswith(folder + os.sep)
+
+
+def risks(plan: list[Deletion], home: str) -> list[str]:
+    """Why this plan needs a confirmation even below CONFIRM_THRESHOLD.
+
+    Two kinds of deletion are worth a question whatever their number: one of
+    mackup's own configs (losing an application config silently stops a
+    whole set of files from syncing anywhere), and a batch of deletions
+    decided by one other machine (a buggy or outdated mackup there must not
+    be able to empty every other machine unasked).
+    """
+    reasons: list[str] = []
+    own_dir = os.path.relpath(dirs.config_dir(), home)
+    if not own_dir.startswith(os.pardir):
+        own = [d for d in plan if _under(d.key, own_dir)]
+        if own:
+            reasons.append(
+                f"{len(own)} of them are mackup's own configs (~/{own_dir})",
+            )
+    by_host: dict[str, int] = {}
+    for deletion in plan:
+        if not deletion.here:
+            host = deletion.host or "another machine"
+            by_host[host] = by_host.get(host, 0) + 1
+    reasons.extend(
+        f"{count} were deleted on {host}"
+        for host, count in sorted(by_host.items())
+        if count >= REMOTE_CONFIRM_THRESHOLD
+    )
+    return reasons
 
 
 def victim_count(plan: list[Deletion]) -> int:

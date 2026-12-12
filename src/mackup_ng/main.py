@@ -16,6 +16,7 @@ Usage:
   mackup-ng [options] check
   mackup-ng [options] trash
   mackup-ng [options] restore <path>...
+  mackup-ng [options] hosts
   mackup-ng [options] mark <marker>
   mackup-ng [options] unmark <marker>
   mackup-ng [options] markers
@@ -55,6 +56,8 @@ Modes of action:
        marker config; exits non-zero when it finds a problem.
  - mackup-ng trash: list what syncs deleted or replaced (conflict copies).
  - mackup-ng restore: bring a deleted file or a conflict copy back.
+ - mackup-ng hosts: list the machines sharing the backup, their mackup-ng
+       version and last sync.
  - mackup-ng mark: set a machine-local marker (e.g. backup, low-resource).
  - mackup-ng unmark: remove a machine-local marker.
  - mackup-ng markers: list known and active markers.
@@ -89,6 +92,7 @@ from . import (
     dconf,
     deletions,
     hooks,
+    hosts,
     ignore,
     info,
     recovery,
@@ -572,16 +576,20 @@ def main() -> None:
                     )
 
         doomed = deletions.victim_count(deletion_plan)
-        if doomed > deletions.CONFIRM_THRESHOLD:
+        risks = deletions.risks(deletion_plan, home)
+        if doomed > deletions.CONFIRM_THRESHOLD or risks:
             for deletion in deletion_plan:
                 print(utils.colorize_message(deletions.describe(deletion)))
+            for risk in risks:
+                print(utils.colorize_message(f"Warning: {risk}"))
             if not utils.confirm(
                 f"{doomed} file(s) were deleted on this or another machine and "
                 "will be moved to the backup trash. Continue?",
             ):
                 die(
-                    "Sync aborted, nothing was changed. Restore the files, or "
-                    "re-run with --force to delete them.",
+                    "Sync aborted, nothing was changed. Restore the files (or"
+                    " `touch` the local copies to keep them), or re-run with"
+                    " --force to delete them.",
                 )
         deletion_stats = deletions.execute(
             deletion_plan,
@@ -709,10 +717,14 @@ def main() -> None:
                     globs=globs,
                 )
             deletions.save_snapshot(snapshot)
+            hosts.record(backup_root, VERSION)
 
         # On consumer machines, load the synced dconf dumps into dconf.
         if role == "restore" and dconf_enabled and requested is None:
             dconf.load_all(dry_run)
+
+        for warning in hosts.warnings(backup_root, VERSION):
+            print(utils.colorize_message(warning))
 
         # Last thing in a real run: one line if a newer release is out. A dry
         # run stays side-effect free, so it neither fetches nor writes a cache.
@@ -735,6 +747,11 @@ def main() -> None:
     elif args["add"] or args["forget"]:
         mckp.check_for_usable_environment()
         run_custom_edit(args, app_db, mckp, dry_run)
+
+    # mackup hosts
+    elif args["hosts"]:
+        mckp.check_for_usable_environment()
+        print("\n".join(hosts.report(mckp.mackup_folder, VERSION)))
 
     # mackup trash
     elif args["trash"]:
